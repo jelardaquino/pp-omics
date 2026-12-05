@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this code, please cite the accompanying manuscript."
+title: "Analysis code for: Exploring Transcriptional and DNA Methylation Signatures of Sexual Behavior and Partner Preference in Rat and Sheep Brain"
+type: software
+authors:
+  - family-names: Aquino
+    given-names: Jelard
+  - family-names: Amodei
+    given-names: Rebecka
+  - family-names: Reyes
+    given-names: Rebeca
+  - family-names: Gómez-Quintanar
+    given-names: Blanca
+  - family-names: Johnson
+    given-names: Michael
+  - family-names: Abshire
+    given-names: Kelly
+  - family-names: Bramble
+    given-names: Matthew S.
+  - family-names: Fernández-Guasti
+    given-names: Alonso
+  - family-names: Vilain
+    given-names: Eric
+  - family-names: Walker
+    given-names: Deena
+  - family-names: Roselli
+    given-names: Charles E.

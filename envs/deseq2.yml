@@ -1,0 +1,15 @@
+name: deseq2
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - bioconductor-deseq2=1.42.0
+  - compilers
+  - make
+  - r-base=4.3
+  - r-data.table
+  - r-ggplot2
+  - r-ggrepel
+  - r-pheatmap
+  - r-readxl
+

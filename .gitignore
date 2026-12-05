@@ -1,0 +1,19 @@
+# large data and pipeline outputs live outside the repo ($PROJ)
+*.fastq.gz
+*.fq.gz
+*.bam
+*.bai
+*.rds
+*.fna
+*.fa
+*.gtf
+analysis/
+logs/
+# OS / editor / language cruft
+.DS_Store
+__pycache__/
+*.pyc
+.Rhistory
+.RData
+.Rproj.user/
+~$*

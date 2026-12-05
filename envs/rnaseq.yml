@@ -1,0 +1,13 @@
+name: rnaseq
+channels:
+  - bioconda
+  - conda-forge
+dependencies:
+  - fastqc=0.12.1
+  - multiqc=1.33
+  - pigz
+  - samtools
+  - star=2.7.11b
+  - subread=2.1.1
+  - trimmomatic=0.40
+
