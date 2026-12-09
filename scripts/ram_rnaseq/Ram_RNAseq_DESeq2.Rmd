@@ -1,0 +1,850 @@
+---
+title: "DE analysis: RNA230104CR"
+author: "Shauna Rakshe"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    number_sections: yes
+    toc: yes
+    toc_depth: '4'
+    toc_float: true
+    theme: paper
+editor_options:
+  chunk_output_type: console
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE)
+
+library(tidyverse)
+library(readxl)
+library(janitor)
+library(edgeR)
+library(DESeq2)
+library(kableExtra)
+library(biomaRt)
+library(EnhancedVolcano)
+library(gt)
+library(apeglm)
+library("RColorBrewer")
+library("pheatmap")
+library(vsn)
+
+c25 <- c(
+     "#E31A1C", # red
+    "green4",
+    "skyblue2", "#FB9A99", # lt pink
+    "#FF7F00", # orange
+    "black", "gold1",
+        "#6A3D9A", # purple
+    
+    "dodgerblue2",
+    "palegreen2",
+    "#CAB2D6", # lt purple
+    "#FDBF6F", # lt orange
+    "gray70", "khaki2",
+    "maroon", "orchid1", "deeppink1", "blue1", "steelblue4",
+    "darkturquoise", "green1", "yellow4", "yellow3",
+    "darkorange4", "brown"
+) 
+```
+
+```{r data, results = "hide", message = F, warning = F}
+#---- load sample table ####
+## sampleskey
+#test <- samplekey <- read_excel(
+ # "data/MPSSR-Roselli Lab_Submission Form_RNA230104CR_sr.xlsx",
+ #  sheet = "Data", skip = 24,
+ #  .name_repair = janitor::make_clean_names
+ # ) #this gives the same
+
+samplekey <- read_excel(
+  "data/MPSSR-Roselli Lab_Submission Form_RNA230104CR_sr.xlsx",
+   sheet = "Data", skip = 24,
+   # col_types = rep("text", 9)
+  ) %>%
+  janitor::clean_names() 
+samplekey <- samplekey %>%
+  filter(!row_number() %in% 19:nrow(samplekey))  #remove empty sampleIDs
+samplekey <- samplekey %>%
+  mutate(
+    #set FOR to be reference
+    phenotype = factor(phenotype, levels = c("FOR", "MOR")),
+    bregion = gsub(" ", "_", samplekey$tissue_or_cell_type_strain),
+    bregion = factor(bregion, levels = c("amygdala", "prefrontal_cortex", "BSNT")),
+    animal = str_remove(sample_name, " ([[:alpha:]])+"),
+    animal = factor(animal)
+  )
+#maybe a problem here... MPSSR sheet is inconsistent with amygdala vs pfc. Sample #6 should be amygdala. 
+#checking this with PI: confirmed should be amygdala
+#this is corrected in _sr version of MPSSR sheet.
+#updated 4/10: added animal (factor) so we can account for within-animal correlation
+
+
+
+## add group variable
+samplekey$group <- apply(samplekey[, c("phenotype", "bregion")], 1, paste, collapse =  "_") |> 
+factor(levels = c("FOR_amygdala",
+                  "MOR_amygdala",
+                  "FOR_prefrontal_cortex",
+                   "MOR_prefrontal_cortex",
+                    "FOR_BSNT",
+                   "MOR_BSNT"
+                 ))
+
+#set up group to be phenotype
+#samplekey$group <- samplekey$phenotype
+#samplekey$group <- relevel(samplekey$group, ref = "FOR")
+
+samplekey$sample_id <- gsub(" ", "_", samplekey$sample_name)
+
+samples <- samplekey
+
+#---- load counts table ####
+raw <- read.delim("data/Ovis_aries_rambouillet.Oar_rambouillet_v1.0.109.txt",
+                  sep="\t", header = TRUE, stringsAsFactors = FALSE)
+
+#head(raw)
+anno <- raw[, c("GeneId", "GeneName", "GeneDescription", "SamplesWithReads")]
+
+#only keep count columns - remove Gene identifiers
+rawCounts <- raw[,-c(1:4)]
+
+# Store GeneID as rownames
+rownames(rawCounts) <- anno[,1]
+
+# change colnames of counts data, to match sample key: take off prefix and suffix
+colnames(rawCounts) <- gsub("RNA230104CR_", "", colnames(rawCounts))
+colnames(rawCounts) <- gsub("_S[[:digit:]]+", "", colnames(rawCounts))
+#head(colnames(rawCounts))
+#head(samples$sample_id)
+
+# sort column names of rawCounts, based on the order of samples$sample_id
+rawCounts <- rawCounts |> 
+  dplyr::select(samples$sample_id)
+
+
+#check it
+#head(colnames(rawCounts), 10)
+#head(samples$sample_id, 10) #looks okay
+#head(rawCounts)
+#samples %>% unique()
+```
+
+# Background
+
+-   There are a total of `r nrow(samples)` Polypay sheep samples
+
+-   There are 2 phenotypes: MOR (n = `r samples |> filter(phenotype == "MOR") |> nrow()` samples) and FOR (n = `r samples |> filter(phenotype == "FOR") |> nrow()` samples).  Each phenotype has 3 biological replicates from 3 different brain regions (amygdala, prefrontal cortex and BSNT).  (There were six animals used total; each animal has a sample for each brain region.)
+
+-   Sample file: `MPSSR-Roselli Lab_Submission Form_RNA230104CR_sr.xlsx`.  (There was a typo in the original file; this is the updated file, with sample 6 corrected to 'Amygdala'.)
+
+-   Raw counts file: `Ovis_aries_rambouillet.Oar_rambouillet_v1.0.109.txt`. The sequencing reads were aligned to the *Ovis aries rambouillet* genome (https://useast.ensembl.org/Ovis_aries_rambouillet/Info/Index).
+
+-   We will perform differential expression (DE) analysis between MOR and FOR phenotypes in each brain region.
+
+-   A previously published study (Bhattacharya et al 2022) used the DESeq2 analysis pipeline, so we will continue with this analysis method.
+
+## Design table inspection
+
+We first check to make sure we have the expected number of samples of each type.
+
+```{r message = F, warning = F}
+
+dds <- DESeqDataSetFromMatrix(countData = rawCounts,
+                              colData = samples,
+                              design = ~ group)
+
+touse <- table(colData(dds)$group)
+
+kable(touse, caption = "Number of samples in each phenotype-region combination",
+      col.names = c("Group", "Sample size")) |>       
+      kable_classic(full_width = F)
+
+x <- DGEList(counts=rawCounts,  samples=samples)
+design <- model.matrix(~group, data=samples)
+#colnames(design) <- gsub("phenotype","",colnames(design))
+#colnames(design)
+```
+
+# Exploratory data analysis
+
+We will use the DESEq2 pipeline for differential expression analysis. This pipeline requires pre-filtering but not normalization (DESeq2 performs its own internal normalization).  Following pre-filtering, we use a variance-stabilizing transformation to remove the dependence of the variance on the mean. This transformation allows the use of principal component analysis (PCA) plots to assess sample clustering. (However, the differential expression analysis will use the un-transformed raw counts.)
+
+## Pre-filtering 
+
+Suzi Fei processed the raw RNA-seq data (please refer to Suzi's report for details) and passed us the summarized raw counts of `r nrow(rawCounts)` genes from `r ncol(rawCounts)` libraries.
+
+Genes with very low expression counts across many samples provide little evidence of differential expression, and can bias downstream analysis.  Therefore, we filter out genes with extreme low counts before further analysis.  
+
+For this analysis, we kept genes that had at least 10 counts in at least 3 libraries (the sample size of the smallest group of samples), which is a recommended pre-filtering threshold for DESeq2.
+
+```{r message = F, warning= F}
+#filtering/normalization for voom
+# which cutoff to use from voom plots
+sm_group <- 3
+
+#threshold of 0.25 gives a good-looking voom plot; but want to choose a larger value such that the # in smallest library is just below 10
+cpm_thres = 1 #gives 7 in smallest library
+keep <- rowSums(cpm(x)>cpm_thres) >= sm_group
+minLib = min(x$samples$lib.size*cpm_thres/(10^6 ) ) %>% floor
+#not sure what this last line does? shows number of counts in smallest library?
+
+x = x[keep,,keep.lib.sizes=FALSE]
+x = calcNormFactors(x) ##TMM normalization
+
+```
+
+
+
+```{r message = F, warning = F}
+#split data to analyze each brain region separately
+#levels(samples$bregion) 
+#levels(samples$phenotype) #check - this must be a factor
+
+#set up original DESeq object with all data
+dds <- DESeqDataSetFromMatrix(countData = rawCounts,
+                              colData = samples,
+                              design = ~ phenotype)
+
+#filter based on entire dataset: at least 10 counts in at least 3 samples
+#specify at least 3 samples with counts >= 10
+keep <- rowSums(counts(dds) >= 10) >= 3
+dds <- dds[keep,]
+
+#I chose to split before estimation of dispersion factors because the MDS plots show differences between the groups - worried that including them all will result in overdispersion for some groups.
+
+```
+
+
+## Variance stabilizing transformation
+
+A plot of standard deviation against the mean shows a distinct increase in standard deviation at lower expression levels (first plot).  Following the variance stabilizing transformation, the relationship of standard deviation to the mean remains roughly constant across the entire range of expression levels (second plot).  This shows that the variance stabilizing transformation is working well and we can proceed to examine sample clustering.
+
+```{r vst}
+#variance stabilization transformation
+
+ntd <- normTransform(dds)
+#rld <- rlog(dds, blind=FALSE)
+vsd <- vst(dds, blind=FALSE)
+
+meanSdPlot(assay(ntd))
+#meanSdPlot(assay(rld))
+meanSdPlot(assay(vsd))
+
+
+```
+
+
+
+
+
+## Unsupervised sample clustering on expression values
+
+
+Here we use principal component (PCA) plots to show similarities and dissimilarities between samples in an unsupervised manner. Sample clustering in PCA plots can help identify factors that contribute to variation in gene expression.
+
+- As expected, the three brain regions form separate clusters.
+
+- We note that there is not a distinct separation between FOR and MOR within each brain region.
+
+- There are no concerning outliers or samples that seem extremely different from their biological replicates.
+
+
+```{r}
+#PCA plot colored by phenotype
+plotPCA(vsd, intgroup=c("phenotype"))
+
+#PCA plot colored by brain region
+plotPCA(vsd, intgroup=c("bregion"))
+
+#PCA plot colored by phenotype and brain region
+plotPCA(vsd, intgroup=c("phenotype", "bregion"))
+```
+
+
+
+```{r eval = F}
+MDSobj=plotMDS(lcpm,ndim=2,top = nrow(x),plot=FALSE)
+xvar <- MDSobj$x
+yvar <- MDSobj$y
+MDSdata=cbind(data.frame(x$samples),pc1=xvar,pc2=yvar)
+
+ggplot(MDSdata,aes(x=pc1,y=pc2,color=phenotype))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS plot, colored by phenotype")
+
+ggplot(MDSdata,aes(x=pc1,y=pc2,color=bregion))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS plot, colored by brain region")
+
+ggplot(MDSdata,aes(x=pc1,y=pc2,color=animal))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS plot, colored by animal")
+
+ggplot(MDSdata,aes(x=pc1,y=pc2,color=group))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS plot, colored by group")
+```
+
+
+
+
+```{r limma_1, message = F, warning = F}
+#see https://ucdavis-bioinformatics-training.github.io/2018-June-RNA-Seq-Workshop/thursday/DE.html
+
+#we already set up design above
+
+vars <- x$samples %>% dplyr::select(group)
+
+design <- model.matrix(~0 + group, data = vars)
+colnames(design)=gsub("group","",colnames(design))
+
+#design2 <- model.matrix(~group, data = vars)
+#this one is very hard to get the contrasts for because the "(Intercept)" throws errors
+
+vwts <- voom(x, design=design, plot = F) #voom uses the fitted model so must specify
+dupcor <- duplicateCorrelation(vwts, design, block = x$samples$animal)
+fit <- lmFit(vwts,design=design,block=x$samples$animal,correlation=dupcor$consensus.correlation)
+
+#checking design and coef names
+#head(coef(fit))
+#design
+```
+
+```{r message = F, warning = F, include = F}
+#remove effects of brain region, cluster by phenotype
+#vwts_rmBatch = removeBatchEffect(vwts, batch=x$samples$bregion, #batch2=x$samples$animal, 
+#covariates=NULL, design=model.matrix(~x$samples$phenotype))
+#MDSobj_rmBatch <- plotMDS(vwts_rmBatch,ndim=2,top = nrow(x),plot=FALSE)
+#xvar=MDSobj_rmBatch$x
+#yvar=MDSobj_rmBatch$y
+#MDSdata_rmBatch=cbind(data.frame(x$samples),pc1=xvar,pc2=yvar)
+
+#g2 <-  ggplot(MDSdata_rmBatch,aes(x=pc1,y=pc2,color=phenotype))+
+#  geom_point(size=3)+
+#  labs(x="Dimension1",
+#       y="Dimension2",
+#       title="MDS with brain region removed")+
+#  theme(legend.position = "bottom")
+#g2
+
+
+#remove effects of brain region and animal, color by phenotype
+#can't do this: matrix is not full rank
+
+#remove effects of animal, color by phenotype
+vwts_rmAn <- removeBatchEffect(vwts, batch=x$samples$animal, #batch2=x$samples$animal, 
+covariates=NULL, design=model.matrix(~x$samples$phenotype))
+MDSobj_rmBatch <- plotMDS(vwts_rmAn,ndim=2,top = nrow(x),plot=FALSE)
+xvar=MDSobj_rmBatch$x
+yvar=MDSobj_rmBatch$y
+MDSdata_rmBatch=cbind(data.frame(x$samples),pc1=xvar,pc2=yvar)
+
+g2 <-  ggplot(MDSdata_rmBatch,aes(x=pc1,y=pc2,color=phenotype))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS with animal ID removed")+
+  theme(legend.position = "bottom")
+g2
+
+g3 <-  ggplot(MDSdata_rmBatch,aes(x=pc1,y=pc2,color=bregion))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS with animal ID removed")+
+  theme(legend.position = "bottom")
+g3
+
+g3 <-  ggplot(MDSdata_rmBatch,aes(x=pc1,y=pc2,color=group))+
+  geom_point(size=3)+
+  labs(x="Dimension1",
+       y="Dimension2",
+       title="MDS with animal ID removed")+
+  theme(legend.position = "bottom")
+g3
+```
+
+
+
+
+```{r limma_2}
+
+
+cont.matrix <- makeContrasts(
+  # difference between phenotypes in each brain region
+  #MOR vs FOR in amygdala is just coefficient 2 (groupMOR_amygdala)
+ `MOR-FOR.amygdala` = MOR_amygdala - FOR_amygdala, 
+ `MOR-FOR.prefrontal`  = MOR_prefrontal_cortex - FOR_prefrontal_cortex, 
+  `MOR-FOR.BSNT` = MOR_BSNT - FOR_BSNT,
+  levels= design
+)
+
+fit2 <- contrasts.fit(fit, cont.matrix)
+fit2 <- eBayes(fit2, robust = TRUE)
+
+#Which genes are most differentially expressed?
+#sort by log-odds (B stat) then by FC
+#top.table <- topTable(fit2, sort.by = "B", , resort.by = "logFC", n = Inf)
+#head(top.table, 20)
+
+resTable <- data.frame(fit2) %>% dplyr::select( matches ("coefficients|p.value")) %>%
+  dplyr::select(-F.p.value)
+
+GeneId <- row.names(fit2) #save rownames to be added later
+
+#rename columns in dataframe
+names(resTable) <- gsub("coefficients","log2FC",names(resTable))
+names(resTable) <- gsub("p.value","pvalue",names(resTable))
+#head(resTable)
+
+#add FDR for each pvalue
+addFDR<- function(pvalueDF){
+  pvalueNames=names(pvalueDF)
+  FDRnames=gsub("pvalue","FDRp",pvalueNames)
+  FDRDF=sapply(pvalueDF,p.adjust, method="BH") %>% data.frame
+  names(FDRDF)=FDRnames
+  FDRDF
+}
+toadd <- addFDR(resTable %>% dplyr::select(contains("pvalue")))
+resTable <- data.frame(resTable, toadd) 
+#head(resTable)
+
+#order df - was not necessary this time!
+toorderdf<-data.frame(names=names(resTable)) %>% 
+  # mutate(type=strsplit2(names,split="\\.")[,1],
+  #        comp=strsplit2(names,split="\\.")[,2]) %>% 
+  # mutate(type=factor(type,levels=c("log2FC","pvalue","FDRp")),
+  #        comp=factor(comp, levels = unique(comp))) %>%  #current order of comps is OK
+  # arrange(comp,type) %>% 
+  mutate(names=as.character(names))
+resTable <- resTable[,toorderdf$names]
+#head(resTable)
+
+#add GeneID back to df
+resTable$GeneId <- row.names(fit2)
+#re-join annotations
+resTable <- right_join(anno %>% dplyr::select(GeneId,GeneName),resTable,by="GeneId")
+
+#table of raw counts
+rawTable<-data.frame(x$counts)[resTable$GeneId,]
+names(rawTable)<-base::paste("raw",names(rawTable), sep="_")
+rawTable$GeneId<-row.names(rawTable)
+rawTable<-rawTable %>% dplyr::select(GeneId, everything())
+
+#table of logCPM 
+lcpmTable<-(cpm(x,log=TRUE) %>% data.frame)[resTable$GeneId,]
+names(lcpmTable)<-base::paste("lcpm",names(lcpmTable), sep="_")
+lcpmTable$GeneId<-row.names(lcpmTable)
+lcpmTable<-lcpmTable %>% dplyr::select(GeneId, everything())
+
+#we did not use SVA: no residuals
+#residualTable = (vwts_rmBatch %>% data.frame)[resTable$GeneId,]
+#names(residualTable)=base::paste("residual",names(residualTable), sep="_")
+#residualTable$GeneId=row.names(residualTable)
+#residualTable=residualTable %>% dplyr::select(GeneId, everything())
+
+
+resultsWcounts=purrr::reduce(list(resTable,rawTable,lcpmTable),inner_join,by="GeneId")
+rownames(resTable ) <- resTable$GeneId
+```
+
+
+```{r limma_3, message = F}
+# add biomaRt data
+
+# BiocManager::install("biomaRt", force = TRUE)
+
+#Here we will use Rambouillet sheep genes; there is also oaries_gene_ensembl for Sheep (texel) genes
+#listDatasets(ensembl) #view available ensembl datasets
+ensembl <- useEnsembl(biomart="genes", dataset="oarambouillet_gene_ensembl")
+
+bm <- getBM(attributes=c('ensembl_gene_id', 'external_gene_name', 'description', 'gene_biotype'),
+           filters=c('ensembl_gene_id' ),
+           values=resultsWcounts,
+           mart=ensembl)
+
+bm <- bm %>%
+  dplyr::rename(GeneId=ensembl_gene_id) %>%
+  dplyr::rename(GeneName=external_gene_name)
+
+# change colnames from "HighDvs..." to "HDvs..."
+colnames(resultsWcounts) <-  sub("igh", "", colnames(resultsWcounts))
+
+#merge biomart datset to resTable2
+bm2 <- merge(bm, resultsWcounts, by=c("GeneId", "GeneName"), all.y=TRUE)
+
+#add meaningful GeneName as rowname when available; otherwise use GeneID
+#rownames(bm2) <- ifelse(bm2$GeneName != "", bm2$GeneName, bm2$GeneId)
+#didn't work: won't allow duplicate row names
+
+
+write.csv(bm2,"DEresults.csv",row.names = FALSE)
+saveRDS(bm2, file="DEresults_annotated.rds")
+
+#head(bm2, 20)
+```
+
+
+
+# Differential expression analysis using DESEq2 
+
+
+
+```{r deseq_1, message = F, results = "hide"}
+
+
+#Amygdala ----------------------------------------------------------------
+
+#subset the data to only amygdala
+dds_amygdala <- dds[ , dds$bregion == "amygdala"]
+
+#calculate dispersion etc.
+dds_amygdala <- DESeq(dds_amygdala)
+
+#resultsNames(dds_amygdala) #"Intercept", "phenotype_MOR_vs_FOR"
+
+# results
+res_amygdala <- results(dds_amygdala)
+#head(res_amygdala)
+#summary(res_amygdala) #12 up, 3 down. adjusted p value < 0.1
+
+#shrinkage
+res_amygdala_shrink <- lfcShrink(dds_amygdala, coef = "phenotype_MOR_vs_FOR", type = "apeglm")
+#summary(res_amygdala_shrink) #12 up, 3, down
+#head(res_amygdala_shrink)
+
+#data.frame(res_amygdala) %>% filter(padj < 0.1, abs(log2FoldChange) > 0.58) %>%nrow() #13
+#data.frame(res_amygdala_shrink)  %>% filter(padj < 0.1, log2FoldChange > 0.58) %>% nrow()  #10
+#data.frame(res_amygdala_shrink)  %>% filter(padj < 0.1, log2FoldChange < -0.58) %>% nrow() #2
+
+# Prefrontal cortex ---------------------------------------------------------
+
+#subset the data to only PC
+dds_prefrontal <- dds[ , dds$bregion == "prefrontal_cortex"]
+
+#calculate dispersion etc.
+dds_prefrontal <- DESeq(dds_prefrontal)
+
+# results
+res_prefrontal <- results(dds_prefrontal)
+#head(res_prefrontal)
+#summary(res_prefrontal) #1 up, zero down
+
+#shrinkage
+res_prefrontal_shrink <- lfcShrink(dds_prefrontal, coef = "phenotype_MOR_vs_FOR", type = "apeglm")
+
+
+#data.frame(res_prefrontal) %>% filter(padj < 0.1, abs(log2FoldChange) > 0.58)
+#data.frame(res_prefrontal_shrink) %>% filter(padj < 0.1, log2FoldChange > 0.58)
+#data.frame(res_prefrontal_shrink) %>% filter(padj < 0.1, log2FoldChange < -0.58)
+
+# BSNT ----------------------------------------------------------------------
+#subset the data to only BSNT
+dds_BSNT <- dds[ , dds$bregion == "BSNT"]
+
+#calculate dispersion etc.
+dds_BSNT <- DESeq(dds_BSNT)
+
+# results
+res_BSNT <- results(dds_BSNT)
+#head(res_BSNT)
+#summary(res_BSNT) #2 up, zero down
+
+#shrinkage
+res_BSNT_shrink <- lfcShrink(dds_BSNT, coef = "phenotype_MOR_vs_FOR", type = "apeglm")
+
+
+#data.frame(res_BSNT) %>% filter(padj < 0.1, abs(log2FoldChange) > 0.58)
+#data.frame(res_BSNT_shrink) %>% filter(padj < 0.1, log2FoldChange > 0.58)
+#data.frame(res_BSNT_shrink) %>% filter(padj < 0.1, log2FoldChange < -0.58)
+
+```
+
+
+```{r }
+
+#amygdala
+#put into nice format to write to file
+res.amygdala <- data.frame(res_amygdala_shrink) %>% dplyr::select(matches("log2FoldChange|pvalue")) 
+#head(res.amygdala)
+GeneId <- row.names(res.amygdala) # save rownames to be added later
+
+
+#add FDR for each pvalue
+addFDR<- function(pvalueDF){
+  pvalueNames=names(pvalueDF)
+  FDRnames=gsub("pvalue","FDRp",pvalueNames)
+  FDRDF=sapply(pvalueDF,p.adjust, method="BH") %>% data.frame
+  names(FDRDF)=FDRnames
+  FDRDF
+}
+toadd <- addFDR(res.amygdala %>% dplyr::select(contains("pvalue")))
+res.amygdala <- data.frame(res.amygdala, toadd)
+#head(res.amygdala) #matches the auto one, good
+#rename columns
+res.amygdala <- res.amygdala %>% dplyr::rename(
+  "log2FC.MOR-FOR.amygdala" = "log2FoldChange",
+  "pvalue.MOR-FOR.amygdala" = "pvalue",
+  "FDRp.MOR-FOR.amygdala" = "FDRp"
+)
+res.amygdala$GeneId <- GeneId
+#head(res.amygdala)
+
+#prefrontal
+res.prefrontal <- data.frame(res_prefrontal_shrink) %>% dplyr::select(matches("log2FoldChange|pvalue")) 
+
+GeneId <- row.names(res.prefrontal) #save rownames to be added later
+
+#add FDR for each pvalue
+toadd <- addFDR(res.prefrontal %>% dplyr::select(contains("pvalue")))
+res.prefrontal <- data.frame(res.prefrontal, toadd)
+#tidy up and rename
+res.prefrontal <- res.prefrontal %>% dplyr::rename(
+  "log2FC.MOR-FOR.prefrontal" = "log2FoldChange",
+  "pvalue.MOR-FOR.prefrontal" = "pvalue",
+  "FDRp.MOR-FOR.prefrontal" = "FDRp"
+)
+res.prefrontal$GeneId <- GeneId
+#head(res.prefrontal)
+
+#BSNT
+res.BSNT <- data.frame(res_BSNT_shrink) %>% dplyr::select(matches("log2FoldChange|pvalue")) 
+
+GeneId <- row.names(res.BSNT) #save rownames to be added later
+
+#add FDR for each pvalue
+toadd <- addFDR(res.BSNT %>% dplyr::select(contains("pvalue")))
+res.BSNT <- data.frame(res.BSNT, toadd)
+#tidy up and rename
+res.BSNT <- res.BSNT %>% dplyr::rename(
+  "log2FC.MOR-FOR.BSNT" = "log2FoldChange",
+  "pvalue.MOR-FOR.BSNT" = "pvalue",
+  "FDRp.MOR-FOR.BSNT" = "FDRp"
+)
+res.BSNT$GeneId <- GeneId
+#head(res.BSNT)
+
+
+
+resultsWcounts.deseq=purrr::reduce(list(res.amygdala, res.prefrontal, res.BSNT,rawTable,lcpmTable),inner_join,by="GeneId")
+resultsWcounts.deseq <- resultsWcounts.deseq %>% dplyr::select(GeneId, everything())
+#colnames(resultsWcounts.deseq)
+
+write.csv(resultsWcounts.deseq,"DEresults_DESeq.csv",row.names = FALSE)
+```
+
+
+```{r }
+#add annotation
+#merge biomart datset to resTable2
+#colnames(bm)
+bm3 <- merge(bm, resultsWcounts.deseq, by=c("GeneId"), all.y=TRUE)
+#head(bm3)
+
+#check for the gene of interest
+#bm3  %>%
+#  filter(GeneName == "BFSP1")
+#FDRp. amygdala 0.15, log2FC 0.7; FDR prefrontal 0.99, FDR BSNT 0.99
+
+write.csv(bm3,"DEresults_anno_DEseq2.csv",row.names = FALSE)
+saveRDS(bm3, file = "DESeqDEresults.rds")
+```
+
+
+
+## Summary of DE results 
+
+Since the provided reference paper, Bhattacharya et al 2022, used the DESeq2 analysis pipeline, we used DESeq2 for this analysis as well. DESeq2 models gene expression using a negative binomial-based count model. DESeq2 requires pre-filtering in order to avoid false positives, but performs its own internal normalization.  Therefore, for this analysis we filtered out genes that did not have at least 10 counts in at least three libraries.  After pre-filtering, we split the dataset into the three separate brain regions and analyzed DE within each brain region separately.  
+
+After fitting the model and estimating coefficients, we used the `apeglm` (Approximate Posterior Estimation) method to shrink the coefficients.  This shrinkage is performed to accurately estimate the log2 fold changes for genes with low expression levels or high variance, and allows a more accurate ranking of genes in terms of differential expression.  In order to identify DE genes, we used the same thresholds as were used in the Bhattacharya paper: absolute value of log2FC > 0.58 (corresponding to an absolute value of FC of > 1.5) and adjusted p value less than 0.1.  With these thresholds, we identified:
+
+- 12 DE genes in MOR sheep compared to FOR sheep in the amygdala (10 upregulated, 2 downregulated).
+
+- 1 DE gene in MOR sheep compared to FOR sheep in the prefrontal cortex (upregulated).
+
+- 2 DE genes in MOR sheep compared to FOR sheep in the BSNT (both upregulated).
+
+
+The gene identified in the Bhattacharya paper as being DE (BFSP1) did show a change in expression and an unadjusted pvalue < 0.1; however, the adjusted p value exceeded the 0.1 threshold. It was most differentially expressed in the amygdala, where its log2FC was 0.705 (MOR compared to FOR) and adjusted pvalue was 0.145.  To view the log2FC and other information for this and other genes, please see the file `DEresults_anno_DEseq2.csv`.  This file can be opened in Excel for filtering and sorting, and contains gene annotations as well as expression information.
+
+    
+The following metrics are provided in this file:
+
+* `log2FC`: Fold change of gene expression in log2 scale. The positive values of `log2FC` for `MOR-FOR` indicate evidence in favor of MOR expression > FOR expression (i.e. genes up-regulated in MOR), while the negative values indicate evidence in favor of MOR expression < FOR expression (i.e. genes down-regulated in MOR). For example, `log2FC` of 1 corresponds to fold change of 2 (up-regulated) and `log2FC` of -1 corresponds to fold change of 0.5 (down-regulated).
+* `pvalue`: Unadjusted p-value for that particular contrast.
+* `FDRp`: FDR (Benjamini and Hochberg, 1995) adjusted p-values; these p values are adjusted for multiple testing so that the type I error rate across the experiment remains under control. 
+
+Along with hypothesis testing results, raw counts (`raw_`) and log-normalized counts in CPM (`lcpm_`) for all samples are also provided.  Each gene has been matched with its annotation using the `oarambouillet_gene_ensembl` file in `biomaRt`.
+
+```{r }
+ #bm3 <- readRDS(DESeqDEresults.rds)
+#bm3 %>% filter(GeneName == "BFSP1") #ENSOARG00020021707
+#bm3 %>% filter(GeneName == "PRL") #ENSOARG00020014542, ENSOARG00020015585
+#bm3 %>% filter(GeneName == "CCK") #ENSOARG00020021710
+#EnhancedVolcano(bm3,
+  #  lab = bm3$GeneName,
+   # x = 'log2FC.MOR-FOR.amygdala',
+   # y = 'pvalue.MOR-FOR.amygdala',
+  #  #pCutoffCol = 'padj',
+   # pCutoff = 1e-6,
+   # FCcutoff = 0.58,
+   # title = "MOR vs FOR in amygdala")
+#labeling doesn't work
+#res.amygdala <- data.frame(res.amygdala)
+#res.prefrontal <- data.frame(res.prefrontal)
+#res.BSNT <- data.frame(res.BSNT)
+
+#res.amygdala$GeneID <- rownames(res.amygdala)
+#res.amygdala %>% filter(abs(log2FoldChange) > 0.58 & pvalue < 0.1) %>% #filter(GeneID == "ENSOARG00020021707") #it's there, just not one of the top ones. padj = 0.99
+
+#amygdala
+table_a <- bm3 %>% filter(abs(`log2FC.MOR-FOR.amygdala`) > 0.58 & `FDRp.MOR-FOR.amygdala` < 0.1) %>% arrange(`pvalue.MOR-FOR.amygdala`) %>% dplyr::select(GeneId, GeneName, `log2FC.MOR-FOR.amygdala`, `pvalue.MOR-FOR.amygdala`, `FDRp.MOR-FOR.amygdala`)
+
+table_a %>% gt::gt() %>% gt::tab_header(title = "DE genes, MOR vs FOR in amygdala")
+
+
+#res.prefrontal$GeneID <- rownames(res.prefrontal)
+bm3 %>% filter(abs(`log2FC.MOR-FOR.prefrontal`) > 0.58 & `FDRp.MOR-FOR.prefrontal` < 0.1) %>% dplyr::select(GeneId, GeneName, `log2FC.MOR-FOR.prefrontal`, `pvalue.MOR-FOR.prefrontal`, `FDRp.MOR-FOR.prefrontal`)%>% arrange(`pvalue.MOR-FOR.prefrontal`) %>%
+  gt::gt() %>% gt::tab_header(title = "DE genes, MOR vs FOR in prefrontal cortex")
+  
+
+#res.BSNT$GeneID <- rownames(res.BSNT)
+bm3 %>% filter(abs(`log2FC.MOR-FOR.BSNT`) > 0.58 & `FDRp.MOR-FOR.BSNT` < 0.1) %>% dplyr::select(GeneId, GeneName, `log2FC.MOR-FOR.BSNT`, `pvalue.MOR-FOR.BSNT`, `FDRp.MOR-FOR.BSNT`) %>%  arrange(`pvalue.MOR-FOR.BSNT`)%>%
+  gt::gt() %>% gt::tab_header(title = "DE genes, MOR vs FOR in BSNT")
+
+```
+
+```{r message = F, warning = F,, fig.dim = c(5, 6)}
+#plotMA(res.amygdala2)
+
+
+
+
+#EnhancedVolcano(res.amygdala,
+   # lab = rownames(res.amygdala),
+   # x = 'log2FoldChange',
+   # y = 'padj',
+   # pCutoff = 10e-6,
+   # FCcutoff = 0.58,
+   # title = "MOR vs FOR in amygdala")
+rownames(bm3) <- bm3$GeneId
+
+EnhancedVolcano(bm3,
+    lab = rownames(bm3),
+    x = "log2FC.MOR-FOR.amygdala",
+    y = 'pvalue.MOR-FOR.amygdala',
+    ylim = c(0, -log10(10e-9)),
+    pCutoffCol = 'FDRp.MOR-FOR.amygdala',
+    pCutoff = 0.1,
+    FCcutoff = 0.58,
+    title = "MOR vs FOR in amygdala")
+
+
+
+EnhancedVolcano(bm3,
+    lab = rownames(bm3),
+    x = "log2FC.MOR-FOR.prefrontal",
+    y = 'pvalue.MOR-FOR.prefrontal',
+    pCutoffCol = 'FDRp.MOR-FOR.prefrontal',
+    pCutoff = 0.1,
+    FCcutoff = 0.58,
+    title = "MOR vs FOR in PC")
+
+
+EnhancedVolcano(bm3,
+    lab = rownames(bm3),
+    x = "log2FC.MOR-FOR.BSNT",
+    y = 'pvalue.MOR-FOR.BSNT',
+    ylim = c(0, -log10(10e-9)),
+    pCutoffCol = 'FDRp.MOR-FOR.BSNT',
+    pCutoff = 0.1,
+    FCcutoff = 0.58,
+    title = "MOR vs FOR in BSNT")
+
+
+```
+
+## Heatmap
+
+This is a heatmap of Z-scores for DE genes in the amygdala.
+
+```{r heatmap_Z, message = F}
+#We want Z scores not lcpm 
+#get this from DESEq2 functions
+vsd <- assay(vst(dds_amygdala)) #variance stabilizing transformation
+Z <- t(scale(t(vsd))) #scale is the Z scoring function - it operates column wise, so we use the t() function to transpose to column = gene, scale it, then transpose back
+
+
+#join on the gene names
+Z <- data.frame(Z)
+Z$GeneId <- rownames(Z)
+Z <- Z %>% left_join(bm, by = "GeneId")
+rownames(Z) <- Z$GeneId
+
+
+#first get all the Amyg columns
+heatmap.df <- Z %>% dplyr::select(GeneName, GeneId, contains("Amyg") )
+
+genes_of_interest <- table_a$GeneId
+heatmap.df <- heatmap.df %>% filter(GeneId %in% genes_of_interest)
+
+#change rowname to gene name if one exists
+heatmap.df <- heatmap.df %>% dplyr::mutate(
+  label = ifelse(GeneName=="", GeneId, GeneName)
+)
+
+#set these labels to row names
+rownames(heatmap.df) <- heatmap.df$label
+
+#give the columns nice names
+#remove anything that hasn't got Amyg in it
+heatmap.df <- heatmap.df %>% dplyr::select(contains("Amyg"))
+#figure outwhat to name them
+#samples %>% dplyr::select(sample_name, phenotype)
+#MOR: 2579 Amyg, 2810 Amyg, 8337 - these are first three columns
+#FOR: 8736 Amyg , 3149 Amyg, 3362 Amyg - these are second set of 3 columns
+colnames(heatmap.df) <- c("MOR-1", "MOR-2", "MOR-3", "FOR-1", "FOR-2", "FOR-3")
+
+#convert to a matrix
+df_mat <- data.matrix(heatmap.df)
+
+#create annotation by column
+pheno_group <- data.frame(Phenotype = rep(c("MOR", "FOR"), c(3, 3)))
+row.names(pheno_group) <- colnames(df_mat)
+
+amyg_heatmap <- pheatmap(df_mat, main = "", 
+         #turn off the dendrograms
+         treeheight_col = 0, treeheight_row = 0,
+         #add annotation by column
+         annotation_col = pheno_group,
+         #gap between cluster of columns
+         cutree_cols = 2,
+         legend_breaks = c(-1.5, -1, -.5, 0, .5, 1, 1.5, max(df_mat)),
+         legend_labels = c("-1.5", "-1", "-0.5", "0", "0.5", "1", "1.5", "Z score\n"),
+         legend = T)
+
+amyg_heatmap
+
+ggsave("amyg_heatmap.png", amyg_heatmap)
+ 
+```
+
+
+
+
+# Next steps
+
+We suggest running pathway analysis based on the unadjusted p-values, in order to provide mechanistic insight into the underlying biology.
+
+
+
